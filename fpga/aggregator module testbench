@@ -1,0 +1,279 @@
+// feel free to change signal names to match your code or vica versa
+
+`timescale 1ns/1ps
+
+module tb_sector_stats;
+
+    localparam int CLK_PERIOD = 10; // 100 MHz
+    localparam logic [15:0] MAX_DIST = 16'd12000;
+
+    // DUT signals
+    logic        clk;
+    logic        rst;
+    logic        pt_valid;
+    logic        pt_ready;
+    logic [15:0] pt_angle;
+    logic [15:0] pt_dist;
+
+    logic        out_valid;
+    logic        out_ready;
+    logic [5:0]  out_sector;
+    logic [15:0] out_min;
+    logic [15:0] out_max;
+    logic [31:0] out_sum;
+    logic [15:0] out_cnt;
+
+    // Scoreboard storage
+    logic [15:0] exp_min [36], exp_max [36], exp_cnt [36];
+    logic [31:0] exp_sum [36];
+
+    logic [5:0]  got_sec [36];
+    logic [15:0] got_min [36], got_max [36], got_cnt [36];
+    logic [31:0] got_sum [36];
+    int          rec_count;
+    int          errors;
+    bit          backpressure_en;
+
+    // Instantiate DUT
+    sector_stats #(.MAX_DIST(MAX_DIST)) dut (
+        .clk       (clk),
+        .rst       (rst),
+        .pt_valid  (pt_valid),
+        .pt_ready  (pt_ready),
+        .pt_angle  (pt_angle),
+        .pt_dist   (pt_dist),
+        .out_valid (out_valid),
+        .out_ready (out_ready),
+        .out_sector(out_sector),
+        .out_min   (out_min),
+        .out_max   (out_max),
+        .out_sum   (out_sum),
+        .out_cnt   (out_cnt)
+    );
+
+    // 100 MHz clock generation
+    initial clk = 1'b0;
+    always #(CLK_PERIOD / 2) clk = ~clk;
+
+    // -------------------------------------------------------------------------
+    // Downstream Consumer Model (Captures records & tests out_ready stalls)
+    // -------------------------------------------------------------------------
+    int stall_cnt;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            out_ready <= 1'b1;
+            rec_count <= 0;
+            stall_cnt <= 0;
+        end else begin
+            // Capture handshake when both valid and ready are high
+            if (out_valid && out_ready) begin
+                if (rec_count < 36) begin
+                    got_sec[rec_count] <= out_sector;
+                    got_min[rec_count] <= out_min;
+                    got_max[rec_count] <= out_max;
+                    got_sum[rec_count] <= out_sum;
+                    got_cnt[rec_count] <= out_cnt;
+                end
+                rec_count <= rec_count + 1;
+            end
+
+            // Periodically deassert out_ready for 3 clocks to verify backpressure
+            if (backpressure_en && out_valid && out_ready && (out_sector[1:0] == 2'b01)) begin
+                out_ready <= 1'b0;
+                stall_cnt <= 3;
+            end else if (stall_cnt > 0) begin
+                stall_cnt <= stall_cnt - 1;
+                if (stall_cnt == 1) out_ready <= 1'b1;
+            end else begin
+                out_ready <= 1'b1;
+            end
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Helper Tasks
+    // -------------------------------------------------------------------------
+    task automatic clear_expected();
+        for (int i = 0; i < 36; i++) begin
+            exp_min[i] = 16'd0;
+            exp_max[i] = 16'd0;
+            exp_sum[i] = 32'd0;
+            exp_cnt[i] = 16'd0;
+        end
+    endtask
+
+    task automatic set_expected(
+        input int sec,
+        input logic [15:0] e_min,
+        input logic [15:0] e_max,
+        input logic [31:0] e_sum,
+        input logic [15:0] e_cnt
+    );
+        exp_min[sec] = e_min;
+        exp_max[sec] = e_max;
+        exp_sum[sec] = e_sum;
+        exp_cnt[sec] = e_cnt;
+    endtask
+
+    // Sends one point using the upstream valid/ready handshake
+    task automatic send_point(input logic [15:0] ang, input logic [15:0] dist);
+        begin
+            while (!pt_ready) @(posedge clk);
+            #1;
+            pt_valid = 1'b1;
+            pt_angle = ang;
+            pt_dist  = dist;
+            @(posedge clk);
+            #1;
+            pt_valid = 1'b0;
+        end
+    endtask
+
+    // Waits for 36 sector records and compares them against expected values
+    task automatic verify_revolution(input string label);
+        int timeout;
+        begin
+            timeout = 0;
+            while (rec_count < 36 && timeout < 500) begin
+                @(posedge clk);
+                timeout++;
+            end
+
+            if (rec_count != 36) begin
+                $error("[%s] TIMEOUT: Expected 36 sector records, got %0d", label, rec_count);
+                errors++;
+            end else begin
+                for (int i = 0; i < 36; i++) begin
+                    if (got_sec[i] !== i[5:0] ||
+                        got_min[i] !== exp_min[i] ||
+                        got_max[i] !== exp_max[i] ||
+                        got_sum[i] !== exp_sum[i] ||
+                        got_cnt[i] !== exp_cnt[i]) begin
+                        $error("[%s] Sector %0d MISMATCH | Got: sec=%0d min=%0d max=%0d sum=%0d cnt=%0d | Exp: min=%0d max=%0d sum=%0d cnt=%0d",
+                               label, i, got_sec[i], got_min[i], got_max[i], got_sum[i], got_cnt[i],
+                               exp_min[i], exp_max[i], exp_sum[i], exp_cnt[i]);
+                        errors++;
+                    end
+                end
+                $display("[%s] Verification complete (36 sectors checked).", label);
+            end
+
+            // Reset counter for the next revolution
+            @(posedge clk);
+            #1;
+            rec_count = 0;
+        end
+    endtask
+
+    // -------------------------------------------------------------------------
+    // Main Stimulus Sequence
+    // -------------------------------------------------------------------------
+    initial begin
+        // Initialize signals
+        rst             = 1'b1;
+        pt_valid        = 1'b0;
+        pt_angle        = 16'd0;
+        pt_dist         = 16'd0;
+        errors          = 0;
+        backpressure_en = 1'b1;
+        clear_expected();
+
+        repeat (4) @(posedge clk);
+        #1;
+        rst = 1'b0;
+        @(posedge clk);
+
+        // Check reset state
+        if (!pt_ready || out_valid) begin
+            $error("Reset check failed: pt_ready=%b, out_valid=%b", pt_ready, out_valid);
+            errors++;
+        end
+
+        // ---------------------------------------------------------------------
+        // TEST 1: First partial revolution after reset (must be discarded)
+        // ---------------------------------------------------------------------
+        $display("--- Sending partial initial revolution (should be discarded) ---");
+        send_point(16'd18000, 16'd1500); // Sector 18
+        send_point(16'd27000, 16'd2500); // Sector 27
+        send_point(16'd35500, 16'd3500); // Sector 35
+
+        repeat (10) @(posedge clk);
+        if (rec_count != 0) begin
+            $error("Partial scan leaked records before first wrap!");
+            errors++;
+        end
+
+        // ---------------------------------------------------------------------
+        // TEST 2: Full Revolution 1 (filtering, 32-bit sum, boundary points)
+        // ---------------------------------------------------------------------
+        $display("--- Sending Revolution 1 ---");
+        // Wrap #1 (355.00 deg -> 5.00 deg): discards partial scan AND starts Rev 1 Sector 0
+        send_point(16'd500, 16'd1000);
+
+        repeat (10) @(posedge clk);
+        if (rec_count != 0) begin
+            $error("First wrap erroneously triggered output for partial scan!");
+            errors++;
+        end
+
+        // Sector 0 (0..999): already has (500, 1000) -> add min=500, max=2500
+        send_point(16'd200, 16'd500);
+        send_point(16'd800, 16'd2500);
+
+        // Sector 1 (1000..1999): single-point sector
+        send_point(16'd1400, 16'd3200);
+
+        // Sector 2 (2000..2999): invalid distances (0 and > MAX_DIST) + valid MAX_DIST
+        send_point(16'd2100, 16'd0);      // dropped
+        send_point(16'd2300, 16'd12001);  // dropped
+        send_point(16'd2600, 16'd12000);  // kept
+
+        // Sector 15 (15000..15999): 7 points * 10000 mm = 70,000 (> 16-bit max 65,535)
+        repeat (7) send_point(16'd15200, 16'd10000);
+
+        // Sector 35 (35072..35999): high-angle sector
+        send_point(16'd35200, 16'd400);
+        send_point(16'd35900, 16'd600);
+
+        // Out-of-bounds angle (>= 36000): dropped
+        send_point(16'd36000, 16'd999);
+
+        // Populate golden scoreboard for Revolution 1
+        clear_expected();
+        set_expected(0,  16'd500,   16'd2500,  32'd4000,  16'd3);
+        set_expected(1,  16'd3200,  16'd3200,  32'd3200,  16'd1);
+        set_expected(2,  16'd12000, 16'd12000, 32'd12000, 16'd1);
+        set_expected(15, 16'd10000, 16'd10000, 32'd70000, 16'd7);
+        set_expected(35, 16'd400,   16'd600,   32'd1000,  16'd2);
+
+        // ---------------------------------------------------------------------
+        // TEST 3: Wrap #2 (flushes Rev 1) & Revolution 2 (checks clean reset)
+        // ---------------------------------------------------------------------
+        $display("--- Triggering Wrap #2 (Rev 1 snapshot) & sending Revolution 2 ---");
+        send_point(16'd100, 16'd800); // Wrap #2: flushes Rev 1, starts Rev 2 Sector 0
+        verify_revolution("Revolution 1");
+
+        // Add one more point in Revolution 2 (Sector 10)
+        send_point(16'd10500, 16'd1234);
+
+        // Populate golden scoreboard for Revolution 2
+        clear_expected();
+        set_expected(0,  16'd800,  16'd800,  32'd800,  16'd1);
+        set_expected(10, 16'd1234, 16'd1234, 32'd1234, 16'd1);
+
+        // Trigger Wrap #3 to flush Revolution 2
+        send_point(16'd300, 16'd500);
+        verify_revolution("Revolution 2");
+
+        // ---------------------------------------------------------------------
+        // Summary
+        // ---------------------------------------------------------------------
+        if (errors == 0)
+            $display("ALL TESTS PASSED!");
+        else
+            $display("TESTBENCH FAILED with %0d error(s).", errors);
+
+        $finish;
+    end
+
+endmodule
